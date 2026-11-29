@@ -288,6 +288,9 @@ open class SwitchGLU: Module, @unchecked Sendable {
     static let runAheadQueue = DispatchQueue(label: "mlx.moe.run-ahead", qos: .userInteractive)
     private var _runAheadEvent: GPUEvent?
     private var _runAheadValue: UInt64 = 0
+    /// The newest ready value built for this layer, read by its queued jobs to tell a job
+    /// whose graph will never run (request cancelled mid-token) from one still on its way.
+    private let _runAheadLatest = RunAheadLatest()
     private var _streamLayer = -1
     // Bytes per expert slab in a stacked buffer; computed once on cold init.
     private var _stackedBytesPerExpert: Int = 0
@@ -466,7 +469,10 @@ open class SwitchGLU: Module, @unchecked Sendable {
             return MLX.squeezed(result, axis: -2)
         }
 
-        if SwitchGLU.runAhead, ahead.isEmpty, let e2s = _expertToSlot, let s2e = _slotToExpert {
+        // One token only: a few-token chunk can route to more distinct experts than there are
+        // slots, which the synchronous path answers by falling back to the legacy path.
+        let oneToken = indices.size == indices.dim(-1)
+        if SwitchGLU.runAhead, oneToken, ahead.isEmpty, let e2s = _expertToSlot, let s2e = _slotToExpert {
             return runAheadExperts(
                 x: x, idx: idx, indices: indices, inverseOrder: inverseOrder, doSort: doSort,
                 isFused: isFused, table: table, e2s: e2s, s2e: s2e)
@@ -588,6 +594,11 @@ open class SwitchGLU: Module, @unchecked Sendable {
         let routedValue = _runAheadValue + 1
         let readyValue = _runAheadValue + 2
         _runAheadValue = readyValue
+        let latest = _runAheadLatest
+        latest.set(readyValue)
+        // Read errors and a failed resolve go to this generation's latch, as on the
+        // synchronous path. The job always signals, so the GPU never waits forever.
+        let latch = SSDStreamingErrorLatch.active
 
         let routed = MLXFast.signalAfter(idx.asType(.uint32), event: event, value: routedValue)
         let e2sReady = MLXFast.waitBefore(e2s, after: routed, event: event, value: readyValue)
@@ -595,34 +606,19 @@ open class SwitchGLU: Module, @unchecked Sendable {
 
         let count = idx.size
         SwitchGLU.runAheadQueue.async { [self] in
-            event.wait(routedValue)
-            let ids = routed.unsafeDataPointerWithoutEval!.assumingMemoryBound(to: UInt32.self)
-            var experts = [Int]()
-            var i = 0
-            while i < count {
-                let e = Int(ids[i])
-                experts.append(e)
-                while i < count && Int(ids[i]) == e { i += 1 }
+            // A built layer whose graph never runs (request cancelled mid-token) never
+            // signals. Once a later token has rebuilt this layer nothing can wait on this
+            // job, so drop it instead of holding up the queue.
+            while !event.wait(routedValue, timeoutMS: 1000) {
+                if latest.value > readyValue { return }
             }
-            guard let resolution = table.resolve(experts, reserved: []) else {
-                fatalError("[run-ahead] slot resolution failed (more distinct experts than slots)")
+            defer { event.signal(readyValue) }
+            let work = {
+                self.serviceRunAhead(
+                    routed: routed, count: count, table: table, isFused: isFused,
+                    e2s: e2s, s2e: s2e, latch: latch)
             }
-            StreamEngine.shared.recordResolution(
-                hits: experts.count - resolution.misses.count, misses: resolution.misses.count)
-            if !resolution.misses.isEmpty {
-                StreamEngine.shared.read(
-                    placementJobs(resolution.misses, isFused: isFused),
-                    units: resolution.misses.count, kind: .miss)
-            }
-            let e2sPtr = UnsafeMutableRawPointer(mutating: e2s.unsafeDataPointerWithoutEval!)
-                .assumingMemoryBound(to: UInt32.self)
-            let s2ePtr = UnsafeMutableRawPointer(mutating: s2e.unsafeDataPointerWithoutEval!)
-                .assumingMemoryBound(to: UInt32.self)
-            for (slot, expert) in table.occupant.enumerated() {
-                s2ePtr[slot] = UInt32(expert ?? 0)
-                if let expert { e2sPtr[expert] = UInt32(slot) }
-            }
-            event.signal(readyValue)
+            if let latch { SSDStreamingErrorLatch.withActive(latch, work) } else { work() }
         }
 
         let slotPerToken = MLX.take(e2sReady, routed.flattened(), axis: 0)
@@ -646,6 +642,44 @@ open class SwitchGLU: Module, @unchecked Sendable {
             return MLX.squeezed(scatterUnsort(x: x, invOrder: inverseOrder, shape: indices.shape), axis: -2)
         }
         return MLX.squeezed(x, axis: -2)
+    }
+
+    /// The CPU half of a run-ahead layer, on `runAheadQueue` once the routing is done.
+    private func serviceRunAhead(
+        routed: MLXArray, count: Int, table: ExpertSlotTable, isFused: Bool,
+        e2s: MLXArray, s2e: MLXArray, latch: SSDStreamingErrorLatch?
+    ) {
+        let ids = routed.unsafeDataPointerWithoutEval!.assumingMemoryBound(to: UInt32.self)
+        var experts = [Int]()
+        var i = 0
+        while i < count {
+            let e = Int(ids[i])
+            experts.append(e)
+            while i < count && Int(ids[i]) == e { i += 1 }
+        }
+        guard let resolution = table.resolve(experts, reserved: []) else {
+            let error = SSDStreamingError(underlyingError: NSError(
+                domain: "SwitchGLU.runAhead", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "\(experts.count) experts do not fit \(table.capacity) slots"]))
+            (latch ?? SSDStreamingErrorLatch.shared).set(error)
+            return
+        }
+        StreamEngine.shared.recordResolution(
+            hits: experts.count - resolution.misses.count, misses: resolution.misses.count)
+        if !resolution.misses.isEmpty {
+            StreamEngine.shared.read(
+                placementJobs(resolution.misses, isFused: isFused),
+                units: resolution.misses.count, kind: .miss)
+        }
+        let e2sPtr = UnsafeMutableRawPointer(mutating: e2s.unsafeDataPointerWithoutEval!)
+            .assumingMemoryBound(to: UInt32.self)
+        let s2ePtr = UnsafeMutableRawPointer(mutating: s2e.unsafeDataPointerWithoutEval!)
+            .assumingMemoryBound(to: UInt32.self)
+        for (slot, expert) in table.occupant.enumerated() {
+            s2ePtr[slot] = UInt32(expert ?? 0)
+            if let expert { e2sPtr[expert] = UInt32(slot) }
+        }
     }
 
     /// Claim slots for guessed experts and read them on a background queue.
@@ -2440,4 +2474,13 @@ final class PendingPrefetch: @unchecked Sendable {
         while state.contains(where: { $0 == .queued || $0 == .running }) { cond.wait() }
         return targets.indices.filter { state[$0] == .failed }.map { targets[$0].slot }
     }
+}
+
+
+/// The newest run-ahead ready value of one layer, shared with its queued jobs.
+final class RunAheadLatest: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value: UInt64 = 0
+    var value: UInt64 { lock.withLock { _value } }
+    func set(_ v: UInt64) { lock.withLock { _value = v } }
 }
