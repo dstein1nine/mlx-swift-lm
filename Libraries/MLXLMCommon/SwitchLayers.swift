@@ -276,7 +276,18 @@ open class SwitchGLU: Module, @unchecked Sendable {
     /// layer, the first step toward building a token's graph without waiting on the router.
     private var _expertToSlot: MLXArray?
     private var _slotToExpert: MLXArray?
-    static let gpuSlotTable = ProcessInfo.processInfo.environment["MLX_MOE_GPU_SLOTS"] == "1"
+    static let gpuSlotTable =
+        ProcessInfo.processInfo.environment["MLX_MOE_GPU_SLOTS"] == "1" || runAhead
+    /// Run-ahead decode (`MLX_MOE_RUN_AHEAD=1`): the layer does not wait for its routing.
+    /// A worker resolves slots and reads misses when the GPU signals the routing is done,
+    /// and the expert matmuls wait on the GPU for the worker's signal, so the CPU builds
+    /// the whole token without blocking. Only without cross-layer prefetch.
+    static let runAhead = ProcessInfo.processInfo.environment["MLX_MOE_RUN_AHEAD"] == "1"
+    /// One serial queue for every layer's run-ahead job: jobs run in layer order and the
+    /// slot tables are only ever touched from one thread while a token is in flight.
+    static let runAheadQueue = DispatchQueue(label: "mlx.moe.run-ahead", qos: .userInteractive)
+    private var _runAheadEvent: GPUEvent?
+    private var _runAheadValue: UInt64 = 0
     private var _streamLayer = -1
     // Bytes per expert slab in a stacked buffer; computed once on cold init.
     private var _stackedBytesPerExpert: Int = 0
@@ -455,6 +466,12 @@ open class SwitchGLU: Module, @unchecked Sendable {
             return MLX.squeezed(result, axis: -2)
         }
 
+        if SwitchGLU.runAhead, ahead.isEmpty, let e2s = _expertToSlot, let s2e = _slotToExpert {
+            return runAheadExperts(
+                x: x, idx: idx, indices: indices, inverseOrder: inverseOrder, doSort: doSort,
+                isFused: isFused, table: table, e2s: e2s, s2e: s2e)
+        }
+
         // Parse routing — `idx.asArray()` is the actual sync point on GPU.
         // By now, GPU work (current attention + router) is mostly done, AND
         // most of this token's experts are already in cache via spec prefetch.
@@ -548,6 +565,83 @@ open class SwitchGLU: Module, @unchecked Sendable {
             intermediate, stackedBuffer: _stackedDown!, slotPerToken: slotPerToken,
             slotExpertsMLX: slotExpertsMLX)
 
+        if doSort {
+            return MLX.squeezed(scatterUnsort(x: x, invOrder: inverseOrder, shape: indices.shape), axis: -2)
+        }
+        return MLX.squeezed(x, axis: -2)
+    }
+
+    /// The run-ahead form of the expert step (`MLX_MOE_RUN_AHEAD=1`). The GPU signals when
+    /// this layer's routing is done; a job on `runAheadQueue` reads it, resolves slots, reads
+    /// the misses into the slot buffers, rewrites the GPU slot tables and signals back. The
+    /// expert matmuls read the tables through `waitBefore`, so they run after that signal.
+    ///
+    /// Safe to overwrite slots and tables in the job: the GPU has run everything before this
+    /// layer's routing, including last token's use of this layer, and the matmuls that read
+    /// them wait for the job.
+    private func runAheadExperts(
+        x: MLXArray, idx: MLXArray, indices: MLXArray, inverseOrder: MLXArray, doSort: Bool,
+        isFused: Bool, table: ExpertSlotTable, e2s: MLXArray, s2e: MLXArray
+    ) -> MLXArray {
+        let event = _runAheadEvent ?? GPUEvent()
+        _runAheadEvent = event
+        let routedValue = _runAheadValue + 1
+        let readyValue = _runAheadValue + 2
+        _runAheadValue = readyValue
+
+        let routed = MLXFast.signalAfter(idx.asType(.uint32), event: event, value: routedValue)
+        let e2sReady = MLXFast.waitBefore(e2s, after: routed, event: event, value: readyValue)
+        let s2eReady = MLXFast.waitBefore(s2e, after: routed, event: event, value: readyValue)
+
+        let count = idx.size
+        SwitchGLU.runAheadQueue.async { [self] in
+            event.wait(routedValue)
+            let ids = routed.unsafeDataPointerWithoutEval!.assumingMemoryBound(to: UInt32.self)
+            var experts = [Int]()
+            var i = 0
+            while i < count {
+                let e = Int(ids[i])
+                experts.append(e)
+                while i < count && Int(ids[i]) == e { i += 1 }
+            }
+            guard let resolution = table.resolve(experts, reserved: []) else {
+                fatalError("[run-ahead] slot resolution failed (more distinct experts than slots)")
+            }
+            StreamEngine.shared.recordResolution(
+                hits: experts.count - resolution.misses.count, misses: resolution.misses.count)
+            if !resolution.misses.isEmpty {
+                StreamEngine.shared.read(
+                    placementJobs(resolution.misses, isFused: isFused),
+                    units: resolution.misses.count, kind: .miss)
+            }
+            let e2sPtr = UnsafeMutableRawPointer(mutating: e2s.unsafeDataPointerWithoutEval!)
+                .assumingMemoryBound(to: UInt32.self)
+            let s2ePtr = UnsafeMutableRawPointer(mutating: s2e.unsafeDataPointerWithoutEval!)
+                .assumingMemoryBound(to: UInt32.self)
+            for (slot, expert) in table.occupant.enumerated() {
+                s2ePtr[slot] = UInt32(expert ?? 0)
+                if let expert { e2sPtr[expert] = UInt32(slot) }
+            }
+            event.signal(readyValue)
+        }
+
+        let slotPerToken = MLX.take(e2sReady, routed.flattened(), axis: 0)
+        var x = x
+        let intermediate: MLXArray
+        if isFused {
+            let (xGate, xUp) = runFusedGateUpMatmul(
+                x: x, gateProj: gateProj, slotPerToken: slotPerToken, slotExpertsMLX: s2eReady)
+            intermediate = activated(xGate, xUp)
+        } else {
+            let xGate = (gateProj as! QuantizedSwitchLinear).computeExpertsFused(
+                x, stackedBuffer: _stackedGate!, slotPerToken: slotPerToken, slotExpertsMLX: s2eReady)
+            let xUp = (upProj as! QuantizedSwitchLinear).computeExpertsFused(
+                x, stackedBuffer: _stackedUp!, slotPerToken: slotPerToken, slotExpertsMLX: s2eReady)
+            intermediate = activated(xGate, xUp)
+        }
+        x = (downProj as! QuantizedSwitchLinear).computeExpertsFused(
+            intermediate, stackedBuffer: _stackedDown!, slotPerToken: slotPerToken,
+            slotExpertsMLX: s2eReady)
         if doSort {
             return MLX.squeezed(scatterUnsort(x: x, invOrder: inverseOrder, shape: indices.shape), axis: -2)
         }
