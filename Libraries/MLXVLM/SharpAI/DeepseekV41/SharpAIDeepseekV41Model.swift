@@ -759,6 +759,15 @@ public final class DeepseekV41HyperConnection: Module {
     var base: MLXArray
     var scale: MLXArray
 
+    /// Decode (one token) runs the mix as one compiled trace: the 20-round Sinkhorn alone is
+    /// ~120 tiny ops per call, two calls per layer, all built and encoded every token. That
+    /// cost shows once run-ahead decode stops the CPU waiting. `DSV41_COMPILE_HC=0` disables.
+    static let compileDecode = ProcessInfo.processInfo.environment["DSV41_COMPILE_HC"] != "0"
+    private let compiledMix = CompiledTrace<DeepseekV41HyperConnection> { hcm, a in
+        let (pre, post, comb) = hcm.mix(a[0])
+        return [pre, post, comb]
+    }
+
     init(_ args: SharpAIDeepseekV41TextConfiguration) {
         hc = args.hcMult
         iters = args.hcSinkhornIters
@@ -773,6 +782,12 @@ public final class DeepseekV41HyperConnection: Module {
 
     /// streams [B, S, hc, D] -> (pre [B,S,hc], post [B,S,hc], comb [B,S,hc,hc])
     func callAsFunction(_ streams: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
+        guard Self.compileDecode, streams.dim(1) == 1 else { return mix(streams) }
+        let r = compiledMix(self, [streams])
+        return (r[0], r[1], r[2])
+    }
+
+    private func mix(_ streams: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
         let batch = streams.dim(0)
         let length = streams.dim(1)
         var flat = streams.reshaped(batch, length, -1).asType(.float32)
