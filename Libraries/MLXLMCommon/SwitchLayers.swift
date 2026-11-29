@@ -271,6 +271,12 @@ open class SwitchGLU: Module, @unchecked Sendable {
     private var _stackedDown: MLXArray?
     // Which expert sits in each stacked slot; created on cold init.
     private var _slotTable: ExpertSlotTable?
+    /// GPU copies of the slot table (`MLX_MOE_GPU_SLOTS=1`): expert -> slot and slot -> expert.
+    /// The expert matmuls read their slots from these instead of arrays built on the CPU each
+    /// layer, the first step toward building a token's graph without waiting on the router.
+    private var _expertToSlot: MLXArray?
+    private var _slotToExpert: MLXArray?
+    static let gpuSlotTable = ProcessInfo.processInfo.environment["MLX_MOE_GPU_SLOTS"] == "1"
     private var _streamLayer = -1
     // Bytes per expert slab in a stacked buffer; computed once on cold init.
     private var _stackedBytesPerExpert: Int = 0
@@ -411,6 +417,11 @@ open class SwitchGLU: Module, @unchecked Sendable {
             _slotTable = ExpertSlotTable(
                 capacity: CACHE_SLOTS, policy: LRUResidencyPolicy(),
                 predictor: PreviousTokenPredictor())
+            if SwitchGLU.gpuSlotTable, let q = gateProj as? QuantizedSwitchLinear {
+                _expertToSlot = MLXArray.zeros([q.scales.dim(0)], type: UInt32.self)
+                _slotToExpert = MLXArray.zeros([CACHE_SLOTS], type: UInt32.self)
+                MLX.eval([_expertToSlot!, _slotToExpert!])
+            }
             _streamLayer = StreamEngine.shared.registerLayer()
         } else {
             // Warm path: kick off GPU work asynchronously while we
@@ -491,13 +502,30 @@ open class SwitchGLU: Module, @unchecked Sendable {
         }
 
         // ── Build slotPerToken + slotExperts arrays for fused compute ──
-        var slotPerTokenArr = [Int32](repeating: 0, count: cpuIndices.count)
-        for (rIdx, r) in ranges.enumerated() {
-            let s = Int32(slotForRange[rIdx])
-            for t in r.start..<r.end { slotPerTokenArr[t] = s }
+        let slotPerToken: MLXArray
+        let slotExpertsMLX: MLXArray
+        if let e2s = _expertToSlot, let s2e = _slotToExpert {
+            // The routing readback above means this layer's previous use (last token) is done,
+            // so the tables can be rewritten in place, like the slot weight buffers.
+            let e2sPtr = UnsafeMutableRawPointer(mutating: e2s.unsafeDataPointerWithoutEval!)
+                .assumingMemoryBound(to: UInt32.self)
+            let s2ePtr = UnsafeMutableRawPointer(mutating: s2e.unsafeDataPointerWithoutEval!)
+                .assumingMemoryBound(to: UInt32.self)
+            for (slot, expert) in table.occupant.enumerated() {
+                s2ePtr[slot] = UInt32(expert ?? 0)
+                if let expert { e2sPtr[expert] = UInt32(slot) }
+            }
+            slotPerToken = MLX.take(e2s, idx.flattened().asType(.uint32), axis: 0)
+            slotExpertsMLX = s2e
+        } else {
+            var slotPerTokenArr = [Int32](repeating: 0, count: cpuIndices.count)
+            for (rIdx, r) in ranges.enumerated() {
+                let s = Int32(slotForRange[rIdx])
+                for t in r.start..<r.end { slotPerTokenArr[t] = s }
+            }
+            slotPerToken = MLXArray(slotPerTokenArr).asType(.uint32)
+            slotExpertsMLX = MLXArray(table.occupant.map { Int32($0 ?? 0) }).asType(.uint32)
         }
-        let slotPerToken = MLXArray(slotPerTokenArr).asType(.uint32)
-        let slotExperts = table.occupant.map { Int32($0 ?? 0) }
 
         // ── Fused compute: ONE gatherQuantizedMM per projection ──
         let intermediate: MLXArray
@@ -507,17 +535,18 @@ open class SwitchGLU: Module, @unchecked Sendable {
                 x: x,
                 gateProj: gateProj,
                 slotPerToken: slotPerToken,
-                slotExperts: slotExperts)
+                slotExpertsMLX: slotExpertsMLX)
             intermediate = activated(xGate, xUp)
         } else {
-            let xGate = gateProj.computeExpertsFused(x, stackedBuffer: _stackedGate!,
-                                                  slotPerToken: slotPerToken, slotExperts: slotExperts)
-            let xUp = upProj.computeExpertsFused(x, stackedBuffer: _stackedUp!,
-                                              slotPerToken: slotPerToken, slotExperts: slotExperts)
+            let xGate = (gateProj as! QuantizedSwitchLinear).computeExpertsFused(
+                x, stackedBuffer: _stackedGate!, slotPerToken: slotPerToken, slotExpertsMLX: slotExpertsMLX)
+            let xUp = (upProj as! QuantizedSwitchLinear).computeExpertsFused(
+                x, stackedBuffer: _stackedUp!, slotPerToken: slotPerToken, slotExpertsMLX: slotExpertsMLX)
             intermediate = activated(xGate, xUp)
         }
-        x = downProj.computeExpertsFused(intermediate, stackedBuffer: _stackedDown!,
-                                      slotPerToken: slotPerToken, slotExperts: slotExperts)
+        x = (downProj as! QuantizedSwitchLinear).computeExpertsFused(
+            intermediate, stackedBuffer: _stackedDown!, slotPerToken: slotPerToken,
+            slotExpertsMLX: slotExpertsMLX)
 
         if doSort {
             return MLX.squeezed(scatterUnsort(x: x, invOrder: inverseOrder, shape: indices.shape), axis: -2)
@@ -604,10 +633,9 @@ open class SwitchGLU: Module, @unchecked Sendable {
         x: MLXArray,
         gateProj: SwitchLinear,
         slotPerToken: MLXArray,
-        slotExperts: [Int32]
+        slotExpertsMLX: MLXArray
     ) -> (MLXArray, MLXArray) {
         let qGate = gateProj as! QuantizedSwitchLinear
-        let slotExpertsMLX = MLXArray(slotExperts).asType(.uint32)
         // Gather the combined scales/biases for the experts currently in our slots.
         // _combinedGateUpScales is [numExperts, 2 * intermediate, hidden / groupSize].
         let stackedScales = MLX.take(_combinedGateUpScales!, slotExpertsMLX, axis: 0)
@@ -2040,7 +2068,18 @@ open class QuantizedSwitchLinear: SwitchLinear, Quantized {
         slotPerToken: MLXArray,
         slotExperts: [Int32]
     ) -> MLXArray {
-        let slotExpertsMLX = MLXArray(slotExperts).asType(.uint32)
+        computeExpertsFused(
+            x, stackedBuffer: stackedBuffer, slotPerToken: slotPerToken,
+            slotExpertsMLX: MLXArray(slotExperts).asType(.uint32))
+    }
+
+    /// Same, with the slot -> expert map already on the GPU (`[N_slots]` uint32).
+    public func computeExpertsFused(
+        _ x: MLXArray,
+        stackedBuffer: MLXArray,
+        slotPerToken: MLXArray,
+        slotExpertsMLX: MLXArray
+    ) -> MLXArray {
         // Gather scales/biases for the experts currently in our slots.
         // Result shape: [N_slots, outputDims, inputDims / groupSize].
         let stackedScales = MLX.take(self.scales, slotExpertsMLX, axis: 0)
