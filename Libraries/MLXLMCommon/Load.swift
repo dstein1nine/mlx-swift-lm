@@ -609,6 +609,20 @@ public func loadWeights(
                     print("[Load] WARNING: \(map.count) of \(sl.numExperts) expert tensors of \(path) are in the shard index.")
                 }
 
+                // Checkpoints that store stacked experts under their own names (Ergo's
+                // `layers.N.feed_forward.up_proj`) say so through the model.
+                if let naming = model as? any StackedExpertNaming,
+                    let key = naming.stackedExpertWeightKey(switchLinearPath: path)
+                {
+                    if ExpertStreamerManager.shared?.getFile(for: key) != nil {
+                        sl.tensorName = key
+                        continue
+                    }
+                    print(
+                        "[Load] WARNING: \(key), the stacked experts of \(path), is not in the shard index."
+                    )
+                }
+
                 // First, check for unstacked format (e.g. Qwen FP8: "experts.N.gate_proj")
                 if bareName.contains(".switch_mlp.") {
                     let unstackedBaseName = bareName.replacingOccurrences(of: ".switch_mlp.", with: ".experts.")
@@ -706,6 +720,13 @@ public protocol ModelDirectoryAttaching {
 /// of the stacked `SwitchLinear` at `path` from the returned key; nil leaves the default lookup.
 public protocol UnstackedExpertNaming {
     func unstackedExpertWeightKey(switchLinearPath path: String, expert: Int) -> String?
+}
+
+/// A model whose checkpoint stores stacked experts under names the default lookup
+/// (`<path>.weight` with common prefixes) does not produce. SSD streaming reads the
+/// `SwitchLinear` at `path` from the returned shard key; nil leaves the default lookup.
+public protocol StackedExpertNaming {
+    func stackedExpertWeightKey(switchLinearPath path: String) -> String?
 }
 
 /// Read every non-expert weight of an SSD-streaming model into memory before serving.
