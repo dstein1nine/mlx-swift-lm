@@ -3,8 +3,9 @@
 // Follows transformers' modeling_ergo.py (5.26). Module keys keep the checkpoint's own names
 // (SharpAIErgoSanitizer). Precision as in the reference: the residual stream, every RMSNorm,
 // the residual gates and the router run in float32; the attention and MLP branches run in the
-// checkpoint dtype (bf16). Experts have no gate projection, so they use two SwitchLinear
-// layers with SwitchGLU's names; M3 swaps in a gate-less SwitchGLU for SSD streaming.
+// checkpoint dtype (bf16). Experts have no gate projection: SwitchGLU with activation relu
+// and the gate reading the up weights computes relu(u) * u = relu²(u), and keeps SwitchGLU's
+// SSD streaming paths (SharpAIErgoSanitizer makes the gate alias).
 
 import Foundation
 import MLX
@@ -134,42 +135,11 @@ final class SharpAIErgoDenseMLP: Module, UnaryLayer {
     }
 }
 
-/// Stacked routed experts without a gate projection: `up`, relu², `down` per selected expert.
-final class SharpAIErgoSwitchMLP: Module {
-    @ModuleInfo(key: "up_proj") var upProj: SwitchLinear
-    @ModuleInfo(key: "down_proj") var downProj: SwitchLinear
-
-    init(_ config: SharpAIErgoConfiguration) {
-        _upProj.wrappedValue = SwitchLinear(
-            inputDims: config.hiddenSize, outputDims: config.moeIntermediateSize,
-            numExperts: config.numExperts, bias: false)
-        _downProj.wrappedValue = SwitchLinear(
-            inputDims: config.moeIntermediateSize, outputDims: config.hiddenSize,
-            numExperts: config.numExperts, bias: false)
-        super.init()
-    }
-
-    /// `x` [B, L, H], `indices` [B, L, k] -> [B, L, k, H].
-    func callAsFunction(_ x: MLXArray, _ indices: MLXArray) -> MLXArray {
-        var x = expandedDimensions(x, axes: [-2, -3])
-        var idx = indices
-        var inverseOrder = MLXArray()
-        let doSort = indices.size >= 64
-        if doSort {
-            (x, idx, inverseOrder) = gatherSort(x: x, indices: indices)
-        }
-        x = downProj(relu2(upProj(x, idx, sortedIndices: doSort)), idx, sortedIndices: doSort)
-        if doSort {
-            x = scatterUnsort(x: x, invOrder: inverseOrder, shape: indices.shape)
-        }
-        return x.squeezed(axis: -2)
-    }
-}
-
 final class SharpAIErgoMoE: Module, UnaryLayer {
     @ModuleInfo(key: "gate_kernel") var gateKernel: Linear
     @ParameterInfo(key: "router_bias") var routerBias: MLXArray
-    @ModuleInfo(key: "switch_mlp") var switchMLP: SharpAIErgoSwitchMLP
+    /// Gate aliased to up, so `relu(up) * up` is relu²(up).
+    @ModuleInfo(key: "switch_mlp") var switchMLP: SwitchGLU
     @ModuleInfo(key: "expert_output_norm") var expertOutputNorm: SharpAIErgoScale
     @ModuleInfo(key: "shared_up_proj") var sharedUpProj: Linear
     @ModuleInfo(key: "shared_down_proj") var sharedDownProj: Linear
@@ -184,7 +154,9 @@ final class SharpAIErgoMoE: Module, UnaryLayer {
         eps = config.rmsNormEps
         _gateKernel.wrappedValue = Linear(config.hiddenSize, config.numExperts, bias: false)
         _routerBias.wrappedValue = MLXArray.zeros([config.numExperts])
-        _switchMLP.wrappedValue = SharpAIErgoSwitchMLP(config)
+        _switchMLP.wrappedValue = SwitchGLU(
+            inputDims: config.hiddenSize, hiddenDims: config.moeIntermediateSize,
+            numExperts: config.numExperts, activation: relu)
         _expertOutputNorm.wrappedValue = SharpAIErgoScale([config.numExperts, config.hiddenSize])
         _sharedUpProj.wrappedValue = Linear(
             config.hiddenSize, config.sharedIntermediateSize, bias: false)

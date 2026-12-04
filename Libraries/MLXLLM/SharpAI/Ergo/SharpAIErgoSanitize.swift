@@ -5,7 +5,9 @@
 //   - `tok_embeddings` -> `model.embed_tokens`, `norm` -> `model.norm`, `output` -> `lm_head`;
 //   - `feed_forward.gate_kernel` [hidden, experts] is transposed into a Linear weight;
 //   - `feed_forward.{up,down}_proj` (stacked experts) move under `switch_mlp`. MXFP4 bytes are
-//     viewed as uint32 words (no value changes) and `<proj>_scale` becomes `.scales`;
+//     viewed as uint32 words (no value changes) and `<proj>_scale` becomes `.scales`. The up
+//     arrays also fill `gate_proj` (same arrays, no copy): SwitchGLU with relu then computes
+//     relu(u) * u = relu²(u);
 //   - `shared_{up,down}_proj` are stored [in, out] (transformers' conversion mapping transposes
 //     them too) and become Linear weights [out, in].
 // Layers at or past `num_hidden_layers` are dropped, so truncated checkpoints load. Keys already
@@ -40,6 +42,10 @@ public enum SharpAIErgoSanitizer {
                 let (name, mapped) = feedForwardKey(
                     key, value, mxfp4: configuration.hasMXFP4Experts)
                 out["model." + name] = mapped
+                if name.contains(".switch_mlp.up_proj.") {
+                    let gate = name.replacingOccurrences(of: ".up_proj.", with: ".gate_proj.")
+                    out["model." + gate] = mapped
+                }
             }
         }
         return out

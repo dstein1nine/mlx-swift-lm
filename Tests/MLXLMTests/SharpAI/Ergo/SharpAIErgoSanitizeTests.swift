@@ -71,6 +71,19 @@ final class SharpAIErgoSanitizeTests: XCTestCase {
         XCTAssertNil(out["model.layers.1.feed_forward.up_proj_scale"])
     }
 
+    /// SwitchGLU's gate reads the up arrays: relu(u) * u = relu²(u).
+    func testGateIsTheUpProjection() throws {
+        let c = try tiny()
+        let out = SharpAIErgoSanitizer.remapCheckpoint(
+            SharpAIErgoTestFixture.checkpoint(for: c), configuration: c)
+        let f = "model.layers.1.feed_forward.switch_mlp."
+        for suffix in ["weight", "scales"] {
+            let up = try XCTUnwrap(out[f + "up_proj." + suffix])
+            let gate = try XCTUnwrap(out[f + "gate_proj." + suffix])
+            XCTAssertTrue(arrayEqual(gate, up).item(Bool.self), suffix)
+        }
+    }
+
     func testLayersPastTheConfiguredCountAreDropped() throws {
         let c = try tiny()
         let out = SharpAIErgoSanitizer.remapCheckpoint(
@@ -98,7 +111,7 @@ final class SharpAIErgoSanitizeTests: XCTestCase {
         let quantizedPaths = model.leafModules().flattened().compactMap { path, module in
             module is QuantizedSwitchLinear ? path : nil
         }
-        XCTAssertEqual(quantizedPaths.count, 2 * (c.hiddenLayers - c.denseBlocks))
+        XCTAssertEqual(quantizedPaths.count, 3 * (c.hiddenLayers - c.denseBlocks))
 
         let expected = Set(model.parameters().flattened().map(\.0))
         XCTAssertEqual(Set(weights.keys).subtracting(expected), [], "tensors with no module")

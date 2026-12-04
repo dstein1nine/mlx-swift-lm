@@ -65,7 +65,7 @@ final class SharpAIErgoGoldenTests: XCTestCase {
         let golden = try loadArrays(url: directory.appendingPathComponent("golden.safetensors"))
         let model = try load(directory)
         let switches = model.leafModules().flattened().compactMap { $0.1 as? QuantizedSwitchLinear }
-        XCTAssertEqual(switches.count, 6)
+        XCTAssertEqual(switches.count, 9)  // gate, up, down in 3 MoE layers
         XCTAssertTrue(switches.allSatisfy { $0.mode == .mxfp4 })
         for prompt in ["short", "long"] {
             let ids = try XCTUnwrap(golden["\(prompt).ids"])
