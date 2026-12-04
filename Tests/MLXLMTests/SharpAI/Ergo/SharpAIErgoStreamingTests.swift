@@ -87,7 +87,14 @@ final class SharpAIErgoStreamingTests: XCTestCase {
 
         let before = StreamEngine.shared.snapshot()
         let streamed = try logits(model)
-        XCTAssertGreaterThan(StreamEngine.shared.snapshot().bytesRead, before.bytesRead)
+        let after = StreamEngine.shared.snapshot()
+        let misses = after.misses - before.misses
+        XCTAssertGreaterThan(misses, 0)
+        // gateIsUp: a miss reads up and down only (the gate is the up slab).
+        let c = model.configuration
+        let upBytes = c.moeIntermediateSize * c.hiddenSize / 2
+        let downBytes = c.hiddenSize * c.moeIntermediateSize / 2
+        XCTAssertEqual(after.bytesRead - before.bytesRead, UInt64(misses * (upBytes + downBytes)))
         for (step, (s, r)) in zip(streamed, resident).enumerated() {
             let diff = abs(s - r).max().item(Float.self)
             let scale = abs(r).max().item(Float.self)

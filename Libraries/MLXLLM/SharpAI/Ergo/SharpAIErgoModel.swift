@@ -5,7 +5,8 @@
 // the residual gates and the router run in float32; the attention and MLP branches run in the
 // checkpoint dtype (bf16). Experts have no gate projection: SwitchGLU with activation relu
 // and the gate reading the up weights computes relu(u) * u = relu²(u), and keeps SwitchGLU's
-// SSD streaming paths (SharpAIErgoSanitizer makes the gate alias).
+// SSD streaming paths (SharpAIErgoSanitizer makes the gate alias). `gateIsUp` makes those paths
+// read and multiply up once.
 
 import Foundation
 import MLX
@@ -156,7 +157,7 @@ final class SharpAIErgoMoE: Module, UnaryLayer {
         _routerBias.wrappedValue = MLXArray.zeros([config.numExperts])
         _switchMLP.wrappedValue = SwitchGLU(
             inputDims: config.hiddenSize, hiddenDims: config.moeIntermediateSize,
-            numExperts: config.numExperts, activation: relu)
+            numExperts: config.numExperts, activation: relu, gateIsUp: true)
         _expertOutputNorm.wrappedValue = SharpAIErgoScale([config.numExperts, config.hiddenSize])
         _sharedUpProj.wrappedValue = Linear(
             config.hiddenSize, config.sharedIntermediateSize, bias: false)
