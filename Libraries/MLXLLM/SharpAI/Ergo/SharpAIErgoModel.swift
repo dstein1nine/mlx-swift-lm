@@ -167,11 +167,16 @@ final class SharpAIErgoMoE: Module, UnaryLayer {
         super.init()
     }
 
-    /// Sigmoid router in float32; the bias picks the experts but does not weight them.
-    func route(_ x: MLXArray) -> (indices: MLXArray, weights: MLXArray) {
+    /// Sigmoid router scores in float32, and the same plus the bias, which picks the experts.
+    func routerScores(_ x: MLXArray) -> (scores: MLXArray, biased: MLXArray) {
         let logits = matmul(x.asType(.float32), gateKernel.weight.asType(.float32).T)
         let scores = sigmoid(logits)
-        let biased = scores + routerBias.asType(.float32)
+        return (scores, scores + routerBias.asType(.float32))
+    }
+
+    /// The bias picks the experts but does not weight them.
+    func route(_ x: MLXArray) -> (indices: MLXArray, weights: MLXArray) {
+        let (scores, biased) = routerScores(x)
         let indices = argPartition(-biased, kth: topK - 1, axis: -1)[.ellipsis, ..<topK]
         var weights = takeAlong(scores, indices, axis: -1)
         weights = weights / (weights.sum(axis: -1, keepDims: true) + 1e-20) * routedScalingFactor
@@ -202,6 +207,8 @@ final class SharpAIErgoDecoderLayer: Module {
     @ModuleInfo(key: "post_ffn_norm") var postFFNNorm: SharpAIErgoRMSNorm
     @ModuleInfo(key: "post_attention_residual") var postAttentionResidual: SharpAIErgoScale
     @ModuleInfo(key: "post_ffn_residual") var postFFNResidual: SharpAIErgoScale
+    /// Later MoE layers, nearest first, for expert prefetch during streamed decode.
+    var lookaheadLinks: [SharpAIErgoLookaheadLink] = []
 
     init(_ config: SharpAIErgoConfiguration, layer: Int) {
         let norm = { SharpAIErgoRMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps) }
@@ -225,9 +232,36 @@ final class SharpAIErgoDecoderLayer: Module {
         var a = attention(attentionNorm(h).asType(branchDType), mask: mask, cache: cache)
         a = postAttentionNorm(a.asType(.float32))
         let h = postAttentionResidual.gate(a, residual: h)
+        if !lookaheadLinks.isEmpty, h.dim(1) == 1, SwitchGLU.lookaheadActive,
+            let moe = feedForward as? SharpAIErgoMoE
+        {
+            moe.switchMLP.lookahead = lookaheadLinks.map {
+                ExpertLookahead(
+                    predicted: $0.predict(h, branchDType: branchDType), target: $0.next.switchMLP)
+            }
+        }
         var f = feedForward(ffnNorm(h).asType(branchDType))
         f = postFFNNorm(f.asType(.float32))
         return postFFNResidual.gate(f, residual: h)
+    }
+}
+
+/// Guesses a later MoE layer's experts by running its norm and router on this layer's
+/// post-attention residual, as that layer would on its own.
+final class SharpAIErgoLookaheadLink {
+    let norm: SharpAIErgoRMSNorm
+    let next: SharpAIErgoMoE
+    let topK: Int
+
+    init(norm: SharpAIErgoRMSNorm, next: SharpAIErgoMoE, topK: Int) {
+        self.norm = norm
+        self.next = next
+        self.topK = topK
+    }
+
+    func predict(_ h: MLXArray, branchDType: DType) -> MLXArray {
+        let biased = next.routerScores(norm(h).asType(branchDType)).biased
+        return argPartition(-biased, kth: topK - 1, axis: -1)[.ellipsis, ..<topK].flattened()
     }
 }
 
@@ -246,6 +280,24 @@ final class SharpAIErgoInner: Module, StreamableMoE {
         layers = (0 ..< config.hiddenLayers).map { SharpAIErgoDecoderLayer(config, layer: $0) }
         norm = SharpAIErgoRMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
         super.init()
+        linkLookahead(
+            topK: SwitchGLU.lookaheadTopK, depth: SwitchGLU.lookaheadDepth,
+            minLayer: SwitchGLU.lookaheadMinLayer)
+    }
+
+    /// Each MoE layer guesses the experts of the next `depth` MoE layers from `minLayer` on
+    /// (`MLX_MOE_PREFETCH_TOPK`, `_DEPTH`, `_MIN_LAYER`). `topK` 0 removes the links.
+    func linkLookahead(topK: Int, depth: Int, minLayer: Int) {
+        for layer in layers { layer.lookaheadLinks = [] }
+        let k = min(topK, configuration.numExperts)
+        guard k > 0 else { return }
+        for i in layers.indices where layers[i].feedForward is SharpAIErgoMoE {
+            for j in i + 1 ..< min(i + 1 + depth, layers.count) where j >= minLayer {
+                guard let next = layers[j].feedForward as? SharpAIErgoMoE else { continue }
+                layers[i].lookaheadLinks.append(
+                    SharpAIErgoLookaheadLink(norm: layers[j].ffnNorm, next: next, topK: k))
+            }
+        }
     }
 
     func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {

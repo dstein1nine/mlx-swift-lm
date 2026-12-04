@@ -17,14 +17,32 @@ final class SharpAIErgoStreamingTests: XCTestCase {
 
     private var directory: URL!
 
-    override func setUpWithError() throws {
-        let json = SharpAIErgoTestFixture.tinyConfigJSON()
+    /// Writes the fixture checkpoint; `overrides` change the tiny config. The fixture's ramp
+    /// weights send every token to the same experts; `randomRouting` makes routing vary.
+    private func writeCheckpoint(
+        layers: Int = 5, overrides: [String: String] = [:], randomRouting: Bool = false
+    ) throws {
+        let json = SharpAIErgoTestFixture.tinyConfigJSON(layers: layers, overrides: overrides)
         let c = try SharpAIErgoTestFixture.configuration(json)
         var weights = SharpAIErgoTestFixture.checkpoint(for: c)
         // E8M0 scales 122...127 (2^-5...1): the fixture's bytes reach 2^128 and overflow.
         for (key, value) in weights where key.hasSuffix("_scale") {
             weights[key] = MLXArray((0 ..< value.size).map { UInt8(122 + $0 % 6) })
                 .reshaped(value.shape)
+        }
+        if randomRouting {
+            let embeddings = weights["tok_embeddings.weight"]!
+            weights["tok_embeddings.weight"] = MLXRandom.normal(
+                embeddings.shape, key: MLXRandom.key(100))
+            for (n, key) in weights.keys.filter({ $0.hasSuffix("gate_kernel") }).sorted()
+                .enumerated()
+            {
+                let shape = weights[key]!.shape
+                weights[key] = (0.3 * MLXRandom.normal(shape, key: MLXRandom.key(UInt64(n))))
+                    .asType(.bfloat16)
+                let bias = key.replacingOccurrences(of: "gate_kernel", with: "router_bias")
+                weights[bias] = MLXArray.zeros([shape[1]])
+            }
         }
         directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("ergo-stream-\(UUID().uuidString)", isDirectory: true)
@@ -39,7 +57,7 @@ final class SharpAIErgoStreamingTests: XCTestCase {
 
     override func tearDownWithError() throws {
         ExpertStreamingConfig.shared.deactivate()
-        try? FileManager.default.removeItem(at: directory)
+        if let directory { try? FileManager.default.removeItem(at: directory) }
     }
 
     private func load(streaming: Bool) throws -> SharpAIErgoModel {
@@ -53,11 +71,12 @@ final class SharpAIErgoStreamingTests: XCTestCase {
         return model
     }
 
-    /// Prompt logits, then three decode steps through the cache.
-    private func logits(_ model: SharpAIErgoModel) throws -> [MLXArray] {
+    /// Prompt logits, then decode steps through the cache.
+    private func logits(_ model: SharpAIErgoModel, decode: [Int32] = [6, 7, 8]) throws -> [MLXArray]
+    {
         let cache = try model.newCache(parameters: nil)
         var out = [model(MLXArray([Int32]([1, 2, 3, 4, 5])).reshaped(1, -1), cache: cache)[0, -1]]
-        for token: Int32 in [6, 7, 8] {
+        for token in decode {
             out.append(model(MLXArray([token]).reshaped(1, 1), cache: cache)[0, -1])
         }
         let result = out.map { $0.asType(.float32) }
@@ -66,6 +85,7 @@ final class SharpAIErgoStreamingTests: XCTestCase {
     }
 
     func testStreamedLoadFindsExpertsAndMatchesResident() throws {
+        try writeCheckpoint()
         let resident = try logits(try load(streaming: false))
         let model = try load(streaming: true)
 
@@ -99,6 +119,39 @@ final class SharpAIErgoStreamingTests: XCTestCase {
             let diff = abs(s - r).max().item(Float.self)
             let scale = abs(r).max().item(Float.self)
             XCTAssertTrue(scale.isFinite && scale > 0, "step \(step) scale \(scale)")
+            XCTAssertLessThanOrEqual(diff, 0.01 * scale, "step \(step): \(diff) of \(scale)")
+        }
+    }
+
+    /// More experts than slots, so next-layer guesses are not all resident: prefetch must
+    /// read some, count them in the bytes read, and leave the logits unchanged.
+    func testDecodePrefetchReadsGuessesAndMatchesResident() throws {
+        try XCTSkipUnless(SwitchGLU.useStackedBuffers, "stacked streaming path disabled")
+        try XCTSkipIf(SwitchGLU.lookaheadTopK == 0, "MLX_MOE_PREFETCH_TOPK=0 in the environment")
+        let experts = 2 * SwitchGLU.MAX_CACHE_SLOTS
+        try writeCheckpoint(
+            layers: 6, overrides: ["num_experts": "\(experts)", "num_experts_per_tok": "4"],
+            randomRouting: true)
+        let decode = (6 ..< 22).map { Int32($0 % 32) }
+        let resident = try logits(try load(streaming: false), decode: decode)
+        let model = try load(streaming: true)
+        model.model.linkLookahead(topK: 4, depth: 1, minLayer: 0)
+        XCTAssertEqual(model.model.layers.map(\.lookaheadLinks.count), [0, 1, 1, 1, 1, 0])
+
+        let before = StreamEngine.shared.snapshot()
+        let streamed = try logits(model, decode: decode)
+        SwitchGLU.prefetchQueue.sync {}
+        let after = StreamEngine.shared.snapshot()
+        let misses = after.misses - before.misses
+        let prefetched = after.prefetchedUnits - before.prefetchedUnits
+        XCTAssertGreaterThan(prefetched, 0)
+        let c = model.configuration
+        let expertBytes = 2 * c.moeIntermediateSize * c.hiddenSize / 2
+        XCTAssertEqual(
+            after.bytesRead - before.bytesRead, UInt64((misses + prefetched) * expertBytes))
+        for (step, (s, r)) in zip(streamed, resident).enumerated() {
+            let diff = abs(s - r).max().item(Float.self)
+            let scale = abs(r).max().item(Float.self)
             XCTAssertLessThanOrEqual(diff, 0.01 * scale, "step \(step): \(diff) of \(scale)")
         }
     }
