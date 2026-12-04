@@ -733,6 +733,14 @@ open class SwitchGLU: Module, @unchecked Sendable {
             extents: try [gateProj, upProj, downProj].map { try $0.ssdExtent(expertIndex: expert) })
     }
 
+    /// Reads expert `expert`'s gate weight, unless the gate is the up projection (`gateIsUp`).
+    private func readGateExpert(
+        _ expert: Int, into dst: MLXArray, fallback: (path: String, tensorName: String)
+    ) {
+        guard !gateIsUp else { return }
+        gateProj.readExpert(expert, into: dst, fallback: fallback)
+    }
+
     /// Reads that place each expert's weights into its stacked slot, in gate, up,
     /// down order. Fused mode puts gate then up in one combined slot.
     private func placementJobs(_ placements: [(slot: Int, expert: Int)], isFused: Bool) -> [ReadJob] {
@@ -830,9 +838,9 @@ open class SwitchGLU: Module, @unchecked Sendable {
                 (xSorted, idx, inverseOrder) = gatherSort(x: xSorted, indices: indices)
             }
             
-            let xGate = gateProj(xSorted, idx, sortedIndices: doSort)
+            let xGate = gateIsUp ? nil : gateProj(xSorted, idx, sortedIndices: doSort)
             let xUp = upProj(xSorted, idx, sortedIndices: doSort)
-            let intermediate = activated(xGate, xUp)
+            let intermediate = activated(xGate ?? xUp, xUp)
             let result = downProj(intermediate, idx, sortedIndices: doSort)
             
             if doSort {
@@ -928,14 +936,17 @@ open class SwitchGLU: Module, @unchecked Sendable {
                 prefetch.errors.catchError {
                     let e = ids[i / 3]
                     switch i % 3 {
-                    case 0: self.gateProj.readExpert(e, into: set.gate[e]!, fallback: gateSSD)
+                    case 0: self.readGateExpert(e, into: set.gate[e]!, fallback: gateSSD)
                     case 1: self.upProj.readExpert(e, into: set.up[e]!, fallback: upSSD)
                     default: self.downProj.readExpert(e, into: set.down[e]!, fallback: downSSD)
                     }
                 }
             }
             StreamEngine.shared.recordPromptRead(
-                bytes: ids.reduce(0) { $0 + set.gate[$1]!.nbytes + set.up[$1]!.nbytes + set.down[$1]!.nbytes },
+                bytes: ids.reduce(0) {
+                    let gate = self.gateIsUp ? 0 : set.gate[$1]!.nbytes
+                    return $0 + gate + set.up[$1]!.nbytes + set.down[$1]!.nbytes
+                },
                 nanos: DispatchTime.now().uptimeNanoseconds - readStart)
         }
         promptPrefetch = prefetch
@@ -1023,9 +1034,10 @@ open class SwitchGLU: Module, @unchecked Sendable {
 
                 if _persistentGate == nil {
                     // ── COLD PATH: first token, allocate persistent buffers ──
-                    _persistentGate = gateProj.allocateExpertBuffers(maxBuffers)
+                    _persistentGate = gateIsUp ? [] : gateProj.allocateExpertBuffers(maxBuffers)
                     _persistentUp = upProj.allocateExpertBuffers(maxBuffers)
                     _persistentDown = downProj.allocateExpertBuffers(maxBuffers)
+                    if gateIsUp { _persistentGate = _persistentUp }
 
 
                     // Merged eval: idx + buffer allocations (same as ssd-opt-v1)
@@ -1068,7 +1080,7 @@ open class SwitchGLU: Module, @unchecked Sendable {
                         let r = ranges[expertIdx]
                         switch projIdx {
                         case 0:
-                            self.gateProj.readExpert(r.id, into: self._persistentGate![expertIdx], fallback: gateSSD)
+                            self.readGateExpert(r.id, into: self._persistentGate![expertIdx], fallback: gateSSD)
                         case 1:
                             self.upProj.readExpert(r.id, into: self._persistentUp![expertIdx], fallback: upSSD)
                         default:
@@ -1085,9 +1097,11 @@ open class SwitchGLU: Module, @unchecked Sendable {
                     let usedGate = Array(_persistentGate![0..<ranges.count])
                     let usedUp = Array(_persistentUp![0..<ranges.count])
                     let usedDown = Array(_persistentDown![0..<ranges.count])
-                    let xGate = gateProj.computeExperts(x, buffers: usedGate, ranges: ranges)
+                    let xGate =
+                        gateIsUp
+                        ? nil : gateProj.computeExperts(x, buffers: usedGate, ranges: ranges)
                     let xUp = upProj.computeExperts(x, buffers: usedUp, ranges: ranges)
-                    let intermediate = activated(xGate, xUp)
+                    let intermediate = activated(xGate ?? xUp, xUp)
                     x = downProj.computeExperts(intermediate, buffers: usedDown, ranges: ranges)
 
                 } else {
@@ -1113,7 +1127,7 @@ open class SwitchGLU: Module, @unchecked Sendable {
                             let expertId = prevIds[slot]
                             switch proj {
                             case 0:
-                                self.gateProj.readExpert(expertId, into: self._persistentGate![slot], fallback: gateSSD)
+                                self.readGateExpert(expertId, into: self._persistentGate![slot], fallback: gateSSD)
                             case 1:
                                 self.upProj.readExpert(expertId, into: self._persistentUp![slot], fallback: upSSD)
                             default:
@@ -1199,7 +1213,7 @@ open class SwitchGLU: Module, @unchecked Sendable {
                                 let info = missInfo[mIdx]
                                 switch proj {
                                 case 0:
-                                    self.gateProj.readExpert(info.expertId, into: self._persistentGate![info.bufferSlot], fallback: gateSSD)
+                                    self.readGateExpert(info.expertId, into: self._persistentGate![info.bufferSlot], fallback: gateSSD)
                                 case 1:
                                     self.upProj.readExpert(info.expertId, into: self._persistentUp![info.bufferSlot], fallback: upSSD)
                                 default:
@@ -1230,7 +1244,7 @@ open class SwitchGLU: Module, @unchecked Sendable {
                             let r = ranges[expertIdx]
                             switch projIdx {
                             case 0:
-                                self.gateProj.readExpert(r.id, into: self._persistentGate![expertIdx], fallback: gateSSD)
+                                self.readGateExpert(r.id, into: self._persistentGate![expertIdx], fallback: gateSSD)
                             case 1:
                                 self.upProj.readExpert(r.id, into: self._persistentUp![expertIdx], fallback: upSSD)
                             default:
@@ -1245,9 +1259,11 @@ open class SwitchGLU: Module, @unchecked Sendable {
                     _previousExpertIds = actualIds
 
                     // Lazy compute (no eval — next layer forces it)
-                    let xGate = gateProj.computeExperts(x, buffers: usedGate, ranges: ranges)
+                    let xGate =
+                        gateIsUp
+                        ? nil : gateProj.computeExperts(x, buffers: usedGate, ranges: ranges)
                     let xUp = upProj.computeExperts(x, buffers: usedUp, ranges: ranges)
-                    let intermediate = activated(xGate, xUp)
+                    let intermediate = activated(xGate ?? xUp, xUp)
                     x = downProj.computeExperts(intermediate, buffers: usedDown, ranges: ranges)
                 }
 
@@ -1289,10 +1305,11 @@ open class SwitchGLU: Module, @unchecked Sendable {
                 let missing = ranges.indices.filter { ready?.experts.contains(ranges[$0].id) != true }
 
                 // Allocate exact buffer count and eval
-                let missGate = gateProj.allocateExpertBuffers(missing.count)
+                let missGateOwn = gateIsUp ? [] : gateProj.allocateExpertBuffers(missing.count)
                 let missUp = upProj.allocateExpertBuffers(missing.count)
                 let missDown = downProj.allocateExpertBuffers(missing.count)
-                MLX.eval(missGate + missUp + missDown)
+                let missGate = gateIsUp ? missUp : missGateOwn
+                MLX.eval(missGateOwn + missUp + missDown)
                 var gateBuffers = ranges.map { ready?.claim.buffers.gate[$0.id] ?? MLXArray() }
                 var upBuffers = ranges.map { ready?.claim.buffers.up[$0.id] ?? MLXArray() }
                 var downBuffers = ranges.map { ready?.claim.buffers.down[$0.id] ?? MLXArray() }
@@ -1312,7 +1329,7 @@ open class SwitchGLU: Module, @unchecked Sendable {
                     let r = ranges[missing[m]]
                     switch i % 3 {
                     case 0:
-                        self.gateProj.readExpert(r.id, into: missGate[m], fallback: gateSSD)
+                        self.readGateExpert(r.id, into: missGate[m], fallback: gateSSD)
                     case 1:
                         self.upProj.readExpert(r.id, into: missUp[m], fallback: upSSD)
                     default:
@@ -1322,7 +1339,7 @@ open class SwitchGLU: Module, @unchecked Sendable {
                 }
                 errState.check()
                 StreamEngine.shared.recordPromptRead(
-                    bytes: (missGate + missUp + missDown).reduce(0) { $0 + $1.nbytes },
+                    bytes: (missGateOwn + missUp + missDown).reduce(0) { $0 + $1.nbytes },
                     nanos: DispatchTime.now().uptimeNanoseconds - readStart)
                 if PromptPrefetch.debug, let ready {
                     let used = Set(ranges.map(\.id))
@@ -1340,9 +1357,10 @@ open class SwitchGLU: Module, @unchecked Sendable {
                 }
 
                 // Lazy compute (no eval — next layer forces it)
-                let xGate = gateProj.computeExperts(x, buffers: gateBuffers, ranges: ranges)
+                let xGate =
+                    gateIsUp ? nil : gateProj.computeExperts(x, buffers: gateBuffers, ranges: ranges)
                 let xUp = upProj.computeExperts(x, buffers: upBuffers, ranges: ranges)
-                let intermediate = activated(xGate, xUp)
+                let intermediate = activated(xGate ?? xUp, xUp)
                 x = downProj.computeExperts(intermediate, buffers: downBuffers, ranges: ranges)
             }
 
@@ -1352,7 +1370,7 @@ open class SwitchGLU: Module, @unchecked Sendable {
 
         // ── Fallback: original sequential path (non-SSD or non-quantized) ──
         let xUp = upProj(x, idx, sortedIndices: doSort)
-        let xGate = gateProj(x, idx, sortedIndices: doSort)
+        let xGate = gateIsUp ? xUp : gateProj(x, idx, sortedIndices: doSort)
         var hidden = activated(xGate, xUp)
         hidden = transformHidden(hidden)
         x = downProj(
