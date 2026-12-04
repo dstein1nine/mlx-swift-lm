@@ -126,6 +126,10 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
     /// Example: `]<]minimax[>[<tool_call>]<]minimax[>[<invoke name="f">]<]minimax[>[<k>v]<]minimax[>[</k>]<]minimax[>[</invoke>]<]minimax[>[</tool_call>`
     case minimaxM3 = "minimax_m3"
 
+    /// Amazon Ergo: compact JSON between control tokens (SharpAI fork).
+    /// Example: `<ctrl3>{"name":"func","arguments":{...}}<ctrl4>`
+    case ergo
+
     /// DeepSeek V4 DSML format; one `calls` block can hold several invokes.
     /// Example: `<｜DSML｜ calls><｜DSML｜ invoke name="f"><｜DSML｜ parameter name="k" string="true">v</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>`
     case deepseekDSML = "deepseek_dsml"
@@ -191,6 +195,8 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
             return Llama3ToolCallParser()
         case .gptOSS:
             return JSONToolCallParser(startTag: "<tool_call>", endTag: "</tool_call>")
+        case .ergo:
+            return JSONToolCallParser(startTag: "<ctrl3>", endTag: "<ctrl4>")
         }
     }
 
@@ -245,7 +251,7 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
                 toolCallPolicy: toolCallPolicy)
 
         case .json, .lfm2, .xmlFunction, .qwen35, .glm4, .gemma, .gemma4, .kimiK2, .minimaxM2,
-            .minimaxM3, .deepseekDSML,
+            .minimaxM3, .ergo, .deepseekDSML,
             .mistral, .llama3:
             return nil
         }
@@ -268,7 +274,7 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
         case .atem:
             return OnyxToolRestartRule(tokenizer: tokenizer).map { [$0] } ?? []
         case .json, .lfm2, .xmlFunction, .qwen35, .glm4, .gemma, .gemma4, .kimiK2, .minimaxM2,
-            .minimaxM3, .deepseekDSML,
+            .minimaxM3, .ergo, .deepseekDSML,
             .mistral,
             .llama3:
             return []
@@ -291,7 +297,7 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
                 }
             }
         case .json, .lfm2, .xmlFunction, .qwen35, .glm4, .gemma, .gemma4, .kimiK2, .minimaxM2,
-            .minimaxM3, .deepseekDSML,
+            .minimaxM3, .ergo, .deepseekDSML,
             .mistral, .llama3:
             0
         }
@@ -346,6 +352,11 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
             return .gemma4
         } else if type.hasPrefix("gemma") {
             return .gemma
+        }
+
+        // Amazon Ergo (SharpAI overlay)
+        if type == "ergo" {
+            return .ergo
         }
 
         // MiniMax M3 family (minimax_m3_vl, minimax_m3_text)
