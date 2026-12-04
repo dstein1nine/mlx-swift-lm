@@ -135,6 +135,9 @@ open class SwitchGLU: Module, @unchecked Sendable {
     let numExperts: Int
     let activation: (MLXArray) -> MLXArray
     let activationProduct: (@Sendable (MLXArray, MLXArray) -> MLXArray)?
+    /// The gate projection holds the up weights (Amazon Ergo: `relu(u) * u = relu²(u)`), so the
+    /// SSD paths read and multiply only up and pass its output as the gate.
+    public let gateIsUp: Bool
 
     /// `activation(gate) * up`, as one compiled dispatch when a fused product was supplied.
     @inline(__always)
@@ -316,7 +319,7 @@ open class SwitchGLU: Module, @unchecked Sendable {
     /// The fused mode runs gate and up as one matmul with one global scale per slot, so it
     /// cannot serve NVFP4 experts, whose gate and up each carry their own per-expert scale.
     private var fusesGateUp: Bool {
-        guard SwitchGLU.useFusedGateUp else { return false }
+        guard SwitchGLU.useFusedGateUp, !gateIsUp else { return false }
         let hasGlobalScale = [gateProj, upProj].contains {
             ($0 as? QuantizedSwitchLinear)?.globalScale != nil
         }
@@ -342,6 +345,7 @@ open class SwitchGLU: Module, @unchecked Sendable {
         self.numExperts = numExperts
         self.activation = MLXNN.silu
         self.activationProduct = compiledSiluProduct
+        self.gateIsUp = false
 
         self._gateProj.wrappedValue = SwitchLinear(
             inputDims: inputDims, outputDims: hiddenDims, numExperts: numExperts, bias: bias)
@@ -415,12 +419,15 @@ open class SwitchGLU: Module, @unchecked Sendable {
                 _stackedBytesPerExpert = _stackedGateUpBytesPerProj
                 _stackedDownBytesPerExpert = _stackedDown!.nbytes / CACHE_SLOTS
             } else {
-                _stackedGate = MLXArray.zeros(
-                    [CACHE_SLOTS, gateProj.weight.dim(1), gateProj.weight.dim(2)]
-                ).asType(gateProj.weight.dtype)
                 _stackedUp = MLXArray.zeros(
                     [CACHE_SLOTS, upProj.weight.dim(1), upProj.weight.dim(2)]
                 ).asType(upProj.weight.dtype)
+                _stackedGate =
+                    gateIsUp
+                    ? _stackedUp
+                    : MLXArray.zeros(
+                        [CACHE_SLOTS, gateProj.weight.dim(1), gateProj.weight.dim(2)]
+                    ).asType(gateProj.weight.dtype)
                 _stackedDown = MLXArray.zeros(
                     [CACHE_SLOTS, downProj.weight.dim(1), downProj.weight.dim(2)]
                 ).asType(downProj.weight.dtype)
@@ -561,11 +568,15 @@ open class SwitchGLU: Module, @unchecked Sendable {
                 slotExpertsMLX: slotExpertsMLX)
             intermediate = activated(xGate, xUp)
         } else {
-            let xGate = (gateProj as! QuantizedSwitchLinear).computeExpertsFused(
-                x, stackedBuffer: _stackedGate!, slotPerToken: slotPerToken, slotExpertsMLX: slotExpertsMLX)
+            let xGate =
+                gateIsUp
+                ? nil
+                : (gateProj as! QuantizedSwitchLinear).computeExpertsFused(
+                    x, stackedBuffer: _stackedGate!, slotPerToken: slotPerToken,
+                    slotExpertsMLX: slotExpertsMLX)
             let xUp = (upProj as! QuantizedSwitchLinear).computeExpertsFused(
                 x, stackedBuffer: _stackedUp!, slotPerToken: slotPerToken, slotExpertsMLX: slotExpertsMLX)
-            intermediate = activated(xGate, xUp)
+            intermediate = activated(xGate ?? xUp, xUp)
         }
         x = (downProj as! QuantizedSwitchLinear).computeExpertsFused(
             intermediate, stackedBuffer: _stackedDown!, slotPerToken: slotPerToken,
@@ -629,11 +640,15 @@ open class SwitchGLU: Module, @unchecked Sendable {
                 x: x, gateProj: gateProj, slotPerToken: slotPerToken, slotExpertsMLX: s2eReady)
             intermediate = activated(xGate, xUp)
         } else {
-            let xGate = (gateProj as! QuantizedSwitchLinear).computeExpertsFused(
-                x, stackedBuffer: _stackedGate!, slotPerToken: slotPerToken, slotExpertsMLX: s2eReady)
+            let xGate =
+                gateIsUp
+                ? nil
+                : (gateProj as! QuantizedSwitchLinear).computeExpertsFused(
+                    x, stackedBuffer: _stackedGate!, slotPerToken: slotPerToken,
+                    slotExpertsMLX: s2eReady)
             let xUp = (upProj as! QuantizedSwitchLinear).computeExpertsFused(
                 x, stackedBuffer: _stackedUp!, slotPerToken: slotPerToken, slotExpertsMLX: s2eReady)
-            intermediate = activated(xGate, xUp)
+            intermediate = activated(xGate ?? xUp, xUp)
         }
         x = (downProj as! QuantizedSwitchLinear).computeExpertsFused(
             intermediate, stackedBuffer: _stackedDown!, slotPerToken: slotPerToken,
@@ -740,7 +755,9 @@ open class SwitchGLU: Module, @unchecked Sendable {
                 jobs.append(ReadJob(dst: _stackedGateUp!, dstOffset: p.slot * 2 * bpe, extent: gate))
                 jobs.append(ReadJob(dst: _stackedGateUp!, dstOffset: p.slot * 2 * bpe + bpe, extent: up))
             } else {
-                jobs.append(ReadJob(dst: _stackedGate!, dstOffset: p.slot * bpe, extent: gate))
+                if !gateIsUp {
+                    jobs.append(ReadJob(dst: _stackedGate!, dstOffset: p.slot * bpe, extent: gate))
+                }
                 jobs.append(ReadJob(dst: _stackedUp!, dstOffset: p.slot * bpe, extent: up))
             }
             jobs.append(ReadJob(dst: _stackedDown!, dstOffset: p.slot * downBpe, extent: down))
@@ -851,6 +868,7 @@ open class SwitchGLU: Module, @unchecked Sendable {
         numExperts: Int,
         activation: @escaping (MLXArray) -> MLXArray,
         activationProduct: (@Sendable (MLXArray, MLXArray) -> MLXArray)? = nil,
+        gateIsUp: Bool = false,
         bias: Bool = false
     ) {
         self.inputDims = inputDims
@@ -858,6 +876,7 @@ open class SwitchGLU: Module, @unchecked Sendable {
         self.numExperts = numExperts
         self.activation = activation
         self.activationProduct = activationProduct
+        self.gateIsUp = gateIsUp
 
         self._gateProj.wrappedValue = SwitchLinear(
             inputDims: inputDims, outputDims: hiddenDims, numExperts: numExperts, bias: bias)
