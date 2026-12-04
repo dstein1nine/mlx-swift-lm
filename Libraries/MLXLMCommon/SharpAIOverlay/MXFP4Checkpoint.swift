@@ -58,6 +58,12 @@ extension SharpAIOverlay {
         -> ModelCheckpoint
     {
         guard expertDtype == "fp4" else { return checkpoint }
+        return applyMXFP4ExpertQuantization(checkpoint)
+    }
+
+    /// The same, for checkpoints that mark MXFP4 experts some other way (Ergo: `quant_method: mxfp4`).
+    /// The caller decides that the checkpoint has MXFP4 experts.
+    public static func applyMXFP4ExpertQuantization(_ checkpoint: ModelCheckpoint) -> ModelCheckpoint {
         var entries = [String: BaseConfiguration.QuantizationOption]()
         for (key, scales) in checkpoint.weights where key.hasSuffix(".scales") && key.contains(mxfp4ExpertPathMarker) {
             let path = String(key.dropLast(".scales".count))
