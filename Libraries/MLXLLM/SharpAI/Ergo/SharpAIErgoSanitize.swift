@@ -6,9 +6,10 @@
 //   - `feed_forward.gate_kernel` [hidden, experts] is transposed into a Linear weight;
 //   - `feed_forward.{up,down}_proj` (stacked experts) move under `switch_mlp`. MXFP4 bytes are
 //     viewed as uint32 words (no value changes) and `<proj>_scale` becomes `.scales`;
-//   - bare `shared_{up,down}_proj` tensors become Linear weights as stored. Their orientation
-//     (both are square) is checked by the golden test.
-// Layers at or past `num_hidden_layers` are dropped, so truncated checkpoints load.
+//   - `shared_{up,down}_proj` are stored [in, out] (transformers' conversion mapping transposes
+//     them too) and become Linear weights [out, in].
+// Layers at or past `num_hidden_layers` are dropped, so truncated checkpoints load. Keys already
+// in module form (`model.…`, `lm_head.…`) pass through, so the mapping is idempotent.
 
 import Foundation
 import MLX
@@ -26,6 +27,14 @@ public enum SharpAIErgoSanitizer {
             case "tok_embeddings.weight": out["model.embed_tokens.weight"] = value
             case "norm.weight": out["model.norm.weight"] = value
             case "output.weight": out["lm_head.weight"] = value
+            case _ where key.hasPrefix("model.") || key.hasPrefix("lm_head."):
+                // Already module keys (an MLX re-save): keep them.
+                if let layer = layerIndex(String(key.dropFirst("model.".count))),
+                    layer >= configuration.hiddenLayers
+                {
+                    continue
+                }
+                out[key] = value
             default:
                 if let layer = layerIndex(key), layer >= configuration.hiddenLayers { continue }
                 let (name, mapped) = feedForwardKey(
@@ -58,7 +67,7 @@ public enum SharpAIErgoSanitizer {
             let proj = key[range.upperBound...].dropLast("_scale".count)
             return (owner + "switch_mlp.\(proj).scales", value.asType(.uint8))
         case "shared_up_proj", "shared_down_proj":
-            return (key + ".weight", value)
+            return (key + ".weight", value.transposed())
         default:
             return (key, value)
         }

@@ -44,7 +44,7 @@ enum SharpAIErgoTestFixture {
             "global_attention_scale": "null", "num_dense_blocks": "1",
             "first_dense_intermediate_size": "128", "num_experts": "4",
             "num_experts_per_tok": "2", "moe_intermediate_size": "32",
-            "shared_intermediate_size": "64", "moe_latent_size": "0",
+            "shared_intermediate_size": "96", "moe_latent_size": "0",
             "moe_routed_scaling_factor": "2.8284271247461903",
             "moe_routing_method": #""sigmoid_topk""#, "moe_expert_output_rms_norm": "true",
             "quantization_config": #"{"quant_method": "mxfp4"}"#,
@@ -94,8 +94,8 @@ enum SharpAIErgoTestFixture {
             w[f + "down_proj"] = bytes([e, h, m / 2])
             w[f + "down_proj_scale"] = bytes([e, h, m / 32])
             w[f + "expert_output_norm.scale"] = floats([e, h])
-            w[f + "shared_up_proj"] = floats([c.sharedIntermediateSize, h], .bfloat16)
-            w[f + "shared_down_proj"] = floats([h, c.sharedIntermediateSize], .bfloat16)
+            w[f + "shared_up_proj"] = floats([h, c.sharedIntermediateSize], .bfloat16)
+            w[f + "shared_down_proj"] = floats([c.sharedIntermediateSize, h], .bfloat16)
             w[f + "shared_expert_output_norm.scale"] = floats([h])
         }
         return w
