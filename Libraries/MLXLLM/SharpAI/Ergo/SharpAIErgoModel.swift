@@ -230,8 +230,10 @@ final class SharpAIErgoDecoderLayer: Module {
     }
 }
 
-final class SharpAIErgoInner: Module {
+final class SharpAIErgoInner: Module, StreamableMoE {
     @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
+    /// SSD streaming happens inside SwitchGLU; this flag only tells the server it applies.
+    var streamExperts = false
     let layers: [SharpAIErgoDecoderLayer]
     let norm: SharpAIErgoRMSNorm
     let configuration: SharpAIErgoConfiguration
@@ -316,5 +318,21 @@ final class SharpAIErgoModel: Module, LLMModel {
 extension SharpAIErgoModel: LoRAModel {
     var loraLayers: [Module] {
         model.layers
+    }
+}
+
+extension SharpAIErgoModel: StackedExpertNaming {
+    /// `model.layers.N.feed_forward.switch_mlp.<proj>` streams from the shard's
+    /// `layers.N.feed_forward.up_proj` (gate and up) or `.down_proj`.
+    func stackedExpertWeightKey(switchLinearPath path: String) -> String? {
+        guard path.hasPrefix("model."), let marker = path.range(of: ".switch_mlp.") else {
+            return nil
+        }
+        let owner = path[path.index(path.startIndex, offsetBy: 6) ..< marker.lowerBound]
+        switch path[marker.upperBound...] {
+        case "gate_proj", "up_proj": return owner + ".up_proj"
+        case "down_proj": return owner + ".down_proj"
+        default: return nil
+        }
     }
 }
