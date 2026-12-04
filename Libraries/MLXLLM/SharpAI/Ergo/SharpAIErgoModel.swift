@@ -312,6 +312,10 @@ final class SharpAIErgoInner: Module, StreamableMoE {
         for (i, layer) in layers.enumerated() {
             let mask = layer.attention.attentionType == .global ? globalMask : slidingMask
             h = layer(h, mask: mask, cache: cache?[i], branchDType: branchDType)
+            // The GPU runs this layer while the CPU builds the next (`MLX_MOE_PIPELINE`).
+            if SwitchGLU.pipelineDecode, h.dim(1) == 1, ExpertStreamingConfig.shared.isEnabled {
+                asyncEval(h)
+            }
         }
         return norm(h)
     }
