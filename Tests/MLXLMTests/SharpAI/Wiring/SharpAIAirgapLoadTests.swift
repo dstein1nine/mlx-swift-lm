@@ -61,6 +61,9 @@ enum SharpAIAirgap {
         .init(key: "dory", json: #"""
 {"architectures":["DoryForCausalLM"],"model_type":"dory","vocab_size":64,"hidden_size":32,"num_hidden_layers":4,"intermediate_size":48,"num_attention_heads":2,"num_key_value_heads":1,"max_position_embeddings":128,"tie_word_embeddings":false,"ngpt_alpha_init":0.05,"attention_output_gate_logit_scale_init":null,"mlp_bias":false,"attention_bias":false,"n_input_layers":1,"n_recurrent_layers":2,"n_output_layers":1,"n_recurrent_loops":2,"head_dim":16,"hidden_act":"silu","initializer_range":0.0177,"dtype":"bfloat16","sliding_window":8,"rope_parameters":{"sliding_attention":{"rope_type":"default","rope_theta":10000,"partial_rotary_factor":1.0},"full_attention":{"rope_type":"default","rope_theta":10000000,"partial_rotary_factor":1.0}},"layer_types":["sliding_attention","mlp","full_attention","mlp"]}
 """#),
+        .init(key: "ergo", json: #"""
+{"model_type":"ergo","hidden_size":64,"num_hidden_layers":5,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"vocab_size":32,"rms_norm_eps":1e-12,"rope_theta":1000000.0,"max_position_embeddings":4096,"tie_word_embeddings":false,"local_attention_window":8,"global_attention_every_n_layers":4,"global_attention_scale":null,"num_dense_blocks":1,"first_dense_intermediate_size":128,"num_experts":4,"num_experts_per_tok":2,"moe_intermediate_size":32,"shared_intermediate_size":96,"moe_latent_size":0,"moe_routed_scaling_factor":2.8284271247461903,"moe_routing_method":"sigmoid_topk","moe_expert_output_rms_norm":true}
+"""#),
         .init(key: "exaone_moe", json: #"""
 {"model_type":"exaone_moe","vocab_size":64,"hidden_size":16,"num_hidden_layers":2,"intermediate_size":32,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":8}
 """#),

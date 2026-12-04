@@ -39,6 +39,7 @@ public enum SharpAIModelOverlays {
         "deepseek_v32",
         "domynedge",
         "dory",
+        "ergo",
         "exaone_moe",
         "flint",
         "granite_swa",
@@ -86,6 +87,7 @@ public enum SharpAIModelOverlays {
             add(SharpAIDeepseekV32Overlay.creators)
             add(SharpAIDomynedgeOverlay.creators)
             add(SharpAIDoryOverlay.creators)
+            add(SharpAIErgoOverlay.creators)
             add(SharpAIExaoneMoeOverlay.creators)
             add(SharpAIFlintOverlay.creators)
             add(SharpAIGraniteSwaOverlay.creators)
