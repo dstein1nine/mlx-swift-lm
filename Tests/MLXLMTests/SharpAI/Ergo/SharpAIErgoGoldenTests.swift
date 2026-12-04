@@ -40,28 +40,21 @@ final class SharpAIErgoGoldenTests: XCTestCase {
     }
 
     /// Last-position logits after the prompt, then the reference's greedy tokens fed through
-    /// the cache. For each step, how far the reference token is below our top logit: logits
-    /// are bf16 (transformers' are fp32), so an exact bf16 tie can pick the other token.
+    /// the cache. For each step, how far the reference token is below our top logit (0 when
+    /// it is our greedy choice). Near-ties within the logit error can go either way: the short
+    /// prompt's step 3 has two candidates 0.03 apart, under the 0.08 logit error.
     private func run(_ model: SharpAIErgoModel, ids: MLXArray, reference: [Int32]) throws
-        -> (MLXArray, [Float], [Float])
+        -> (MLXArray, [Float])
     {
         let cache = try model.newCache(parameters: nil)
         let logits = model(ids.reshaped(1, -1), cache: cache)[0, -1].asType(.float32)
         var step = logits
         var gaps: [Float] = []
-        var steps: [Float] = []
         for token in reference {
-            let top = step.max().item(Float.self)
-            gaps.append(top - step[Int(token)].item(Float.self))
-            steps.append(bf16Step(top))
+            gaps.append((step.max() - step[Int(token)]).item(Float.self))
             step = model(MLXArray([token]).reshaped(1, 1), cache: cache)[0, -1].asType(.float32)
         }
-        return (logits, gaps, steps)
-    }
-
-    /// Spacing of bf16 values (8 significant bits) at magnitude x.
-    private func bf16Step(_ x: Float) -> Float {
-        Float(sign: .plus, exponent: abs(x).exponent - 7, significand: 1)
+        return (logits, gaps)
     }
 
     private func check(
@@ -74,7 +67,7 @@ final class SharpAIErgoGoldenTests: XCTestCase {
             let ids = try XCTUnwrap(golden["\(prompt).ids"])
             let expected = try XCTUnwrap(golden["\(prompt).logits"])
             let expectedGreedy = try XCTUnwrap(golden["\(prompt).greedy"]).asArray(Int32.self)
-            let (logits, gaps, steps) = try run(model, ids: ids, reference: expectedGreedy)
+            let (logits, gaps) = try run(model, ids: ids, reference: expectedGreedy)
             let maxDiff = abs(logits - expected).max().item(Float.self)
             let scale = abs(expected).max().item(Float.self)
             print(
@@ -84,8 +77,8 @@ final class SharpAIErgoGoldenTests: XCTestCase {
                 argMax(logits).item(Int32.self), argMax(expected).item(Int32.self),
                 "\(label) \(prompt) argmax")
             XCTAssertLessThan(maxDiff, 0.01 * scale, "\(label) \(prompt) logits")
-            for (i, (gap, step)) in zip(gaps, steps).enumerated() {
-                XCTAssertLessThanOrEqual(gap, step, "\(label) \(prompt) greedy step \(i + 1)")
+            for (i, gap) in gaps.enumerated() {
+                XCTAssertLessThan(gap, 0.01 * scale, "\(label) \(prompt) greedy step \(i + 1)")
             }
         }
     }

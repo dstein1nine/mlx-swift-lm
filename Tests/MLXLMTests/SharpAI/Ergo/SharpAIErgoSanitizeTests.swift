@@ -71,6 +71,16 @@ final class SharpAIErgoSanitizeTests: XCTestCase {
         XCTAssertNil(out["model.layers.1.feed_forward.up_proj_scale"])
     }
 
+    /// The reference's lm_head matmul is float32, so the weight is stored that way.
+    func testLMHeadIsFloat32() throws {
+        let c = try tiny()
+        let out = SharpAIErgoSanitizer.remapCheckpoint(
+            SharpAIErgoTestFixture.checkpoint(for: c), configuration: c)
+        XCTAssertEqual(try XCTUnwrap(out["lm_head.weight"]).dtype, .float32)
+        let again = SharpAIErgoSanitizer.remapCheckpoint(out, configuration: c)
+        XCTAssertEqual(try XCTUnwrap(again["lm_head.weight"]).dtype, .float32)
+    }
+
     /// SwitchGLU's gate reads the up arrays: relu(u) * u = relu²(u).
     func testGateIsTheUpProjection() throws {
         let c = try tiny()

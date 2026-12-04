@@ -283,13 +283,14 @@ final class SharpAIErgoModel: Module, LLMModel {
         super.init()
     }
 
-    /// Logits from the bf16-rounded final hidden state, as the reference's lm_head does.
+    /// Logits as the reference computes them: the final hidden state rounded to bf16, then a
+    /// float32 matmul (the sanitizer stores lm_head in float32).
     func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         let h = model(inputs, cache: cache)
         guard let lmHead else {
             return model.embedTokens.asLinear(h)
         }
-        return lmHead(h.asType(lmHead.weight.dtype))
+        return lmHead(h.asType(.bfloat16).asType(.float32))
     }
 
     /// Rotating caches of `local_attention_window` for sliding layers, standard ones for global.

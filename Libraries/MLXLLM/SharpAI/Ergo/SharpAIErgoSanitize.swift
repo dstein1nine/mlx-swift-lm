@@ -2,7 +2,8 @@
 //
 // The module tree keeps the checkpoint's own names, so most keys only gain the `model.` prefix.
 // Names, dtypes and shapes were read from the Ergo-mxfp4 shard headers (2026-12-03):
-//   - `tok_embeddings` -> `model.embed_tokens`, `norm` -> `model.norm`, `output` -> `lm_head`;
+//   - `tok_embeddings` -> `model.embed_tokens`, `norm` -> `model.norm`, `output` -> `lm_head`,
+//     stored in float32 because the reference's lm_head matmul is float32 (+4.3 GB);
 //   - `feed_forward.gate_kernel` [hidden, experts] is transposed into a Linear weight;
 //   - `feed_forward.{up,down}_proj` (stacked experts) move under `switch_mlp`. MXFP4 bytes are
 //     viewed as uint32 words (no value changes) and `<proj>_scale` becomes `.scales`. The up
@@ -28,7 +29,7 @@ public enum SharpAIErgoSanitizer {
             switch key {
             case "tok_embeddings.weight": out["model.embed_tokens.weight"] = value
             case "norm.weight": out["model.norm.weight"] = value
-            case "output.weight": out["lm_head.weight"] = value
+            case "output.weight": out["lm_head.weight"] = value.asType(.float32)
             case _ where key.hasPrefix("model.") || key.hasPrefix("lm_head."):
                 // Already module keys (an MLX re-save): keep them.
                 if let layer = layerIndex(String(key.dropFirst("model.".count))),
@@ -36,7 +37,7 @@ public enum SharpAIErgoSanitizer {
                 {
                     continue
                 }
-                out[key] = value
+                out[key] = key == "lm_head.weight" ? value.asType(.float32) : value
             default:
                 if let layer = layerIndex(key), layer >= configuration.hiddenLayers { continue }
                 let (name, mapped) = feedForwardKey(
