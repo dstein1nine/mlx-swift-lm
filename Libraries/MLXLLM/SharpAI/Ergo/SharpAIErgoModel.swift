@@ -265,6 +265,9 @@ final class SharpAIErgoInner: Module, StreamableMoE {
 }
 
 final class SharpAIErgoModel: Module, LLMModel {
+    /// Calls are compact JSON between `<ctrl3>` and `<ctrl4>`.
+    var toolCallFormat: ToolCallFormat? { .ergo }
+
     let configuration: SharpAIErgoConfiguration
     let vocabularySize: Int
     let kvHeads: [Int]

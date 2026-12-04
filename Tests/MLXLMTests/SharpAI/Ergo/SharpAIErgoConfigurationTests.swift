@@ -50,4 +50,10 @@ final class SharpAIErgoConfigurationTests: XCTestCase {
         XCTAssertNoThrow(try c.validateForConstruction())
         XCTAssertFalse(c.hasMXFP4Experts)
     }
+
+    /// The loader asks the model for its tool-call format.
+    func testModelDeclaresTheErgoToolCallFormat() throws {
+        let c = try SharpAIErgoTestFixture.configuration(SharpAIErgoTestFixture.tinyConfigJSON())
+        XCTAssertEqual(SharpAIErgoModel(c).toolCallFormat, .ergo)
+    }
 }
