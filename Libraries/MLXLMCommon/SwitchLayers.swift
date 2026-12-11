@@ -444,6 +444,9 @@ open class SwitchGLU: Module, @unchecked Sendable {
                 MLX.eval([_expertToSlot!, _slotToExpert!])
             }
             _streamLayer = StreamEngine.shared.registerLayer()
+            DecodeRewarm.shared.register(layer: _streamLayer, experts: numExperts) { [weak self] e in
+                try? self?.makeExpertUnit(e).extents
+            }
         } else {
             // Warm path: kick off GPU work asynchronously while we
             // speculatively prefetch the prev-token's experts. The pread
@@ -511,6 +514,7 @@ open class SwitchGLU: Module, @unchecked Sendable {
         _pendingPrefetches = []
         guard let resolution = table.resolve(ranges.map { $0.id }, reserved: reserved) else { return nil }
         let slotForRange = resolution.slots
+        DecodeRewarm.shared.noteDecode(layer: _streamLayer, experts: ranges.map { $0.id })
         StreamEngine.shared.recordResolution(
             hits: ranges.count - resolution.misses.count, misses: resolution.misses.count)
 
@@ -680,6 +684,7 @@ open class SwitchGLU: Module, @unchecked Sendable {
             (latch ?? SSDStreamingErrorLatch.shared).set(error)
             return
         }
+        DecodeRewarm.shared.noteDecode(layer: _streamLayer, experts: experts)
         StreamEngine.shared.recordResolution(
             hits: experts.count - resolution.misses.count, misses: resolution.misses.count)
         if !resolution.misses.isEmpty {

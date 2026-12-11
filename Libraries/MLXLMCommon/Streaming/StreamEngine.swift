@@ -84,6 +84,7 @@ public final class StreamEngine: @unchecked Sendable {
     public func snapshot() -> Metrics { lock.withLock { metrics } }
 
     public func recordPromptRead(bytes: Int, nanos: UInt64) {
+        DecodeRewarm.shared.notePromptRead(bytes: bytes)
         lock.withLock {
             metrics.promptBytesRead += UInt64(bytes)
             metrics.promptReadNanos += nanos
