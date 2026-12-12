@@ -81,6 +81,8 @@ class SharpAIMinimaxM3TextSparseMoE: Module, UnaryLayer {
     @ModuleInfo(key: "shared_experts") var sharedExperts: SharpAIMinimaxM3TextMLP
     let topK: Int
     let routedScalingFactor: Float
+    /// Last routed expert indices, kept only while `MLX_MOE_ROUTE_PROBE` is set.
+    var lastRoutedIndices: MLXArray?
 
     init(_ config: SharpAIMinimaxM3TextConfiguration) {
         let alpha = config.swigluAlpha
@@ -118,6 +120,7 @@ class SharpAIMinimaxM3TextSparseMoE: Module, UnaryLayer {
         let scores = sigmoid(gate(x).asType(.float32))
         let selection = scores + eScoreCorrectionBias
         let inds = argPartition(-selection, kth: topK - 1, axis: -1)[.ellipsis, ..<topK]
+        if RoutingProbe.shared != nil { lastRoutedIndices = inds }
         var weights = takeAlong(scores, inds, axis: -1)
         weights = weights / (weights.sum(axis: -1, keepDims: true) + 1e-20)
         weights = (weights * routedScalingFactor).asType(x.dtype)
@@ -389,8 +392,23 @@ class SharpAIMinimaxM3TextInner: Module, StreamableMoE {
     func callAsFunction(_ inputs: MLXArray, cache: [CacheList]?) -> MLXArray {
         var h = embedTokens(inputs)
         let mask = createAttentionMask(h: h, cache: cache?.first?[0])
+        let probe = h.dim(1) == 1 ? RoutingProbe.shared : nil
+        var probeInputs: [MLXArray] = []
         for (i, layer) in layers.enumerated() {
+            if probe != nil { probeInputs.append(h) }
             h = layer(h, mask: mask, cache: cache?[i])
+        }
+        if let probe {
+            var actual: [Int: MLXArray] = [:]
+            for (i, layer) in layers.enumerated() {
+                if let idx = layer.moe?.lastRoutedIndices { actual[i] = idx }
+            }
+            probe.record(layerCount: layers.count, inputs: probeInputs, actual: actual) { i, x, top in
+                guard let moe = self.layers[i].moe else { return nil }
+                let scores = sigmoid(moe.gate(self.layers[i].postAttentionLayerNorm(x)).asType(.float32))
+                    + moe.eScoreCorrectionBias
+                return argSort(-scores, axis: -1)[.ellipsis, ..<top]
+            }
         }
         return norm(h)
     }

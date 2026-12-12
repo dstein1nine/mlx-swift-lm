@@ -5,7 +5,8 @@ import MLXNN
 /// Measures how well each MoE layer's router predicts its experts from earlier hidden
 /// states, to size an expert prefetcher. Enabled by `MLX_MOE_ROUTE_PROBE=<path>`; writes
 /// one JSON line per decoded token with recall at lookahead 1-3 and guess sizes 8/16/32.
-/// Measurement only: it adds GPU syncs. Exact for `n_group == 1` routers (Kimi K2, GLM-5).
+/// Measurement only: it adds GPU syncs. Exact for `n_group == 1` routers (Kimi K2, GLM-5)
+/// and MiniMax M3 (sigmoid + correction bias, no groups).
 final class RoutingProbe: @unchecked Sendable {
     static let shared: RoutingProbe? = {
         guard let path = ProcessInfo.processInfo.environment["MLX_MOE_ROUTE_PROBE"],
@@ -43,14 +44,25 @@ final class RoutingProbe: @unchecked Sendable {
     func record(
         layers: [DeepseekV32DecoderLayer], inputs: [MLXArray], actual: [Int: MLXArray]
     ) {
+        record(layerCount: layers.count, inputs: inputs, actual: actual) { i, h, top in
+            guard let moe = layers[i].mlp as? DeepseekV3MoE else { return nil }
+            return self.ranking(moe, layers[i].postAttentionLayerNorm, h, top: top)
+        }
+    }
+
+    /// Model-agnostic form: `rank(i, h, top)` returns layer `i`'s `top` best experts for
+    /// hidden state `h` (its post-attention norm and router applied), or nil for a dense layer.
+    func record(
+        layerCount: Int, inputs: [MLXArray], actual: [Int: MLXArray],
+        rank: (Int, MLXArray, Int) -> MLXArray?
+    ) {
         let maxGuess = Self.guessSizes.max()!
         var guesses: [(layer: Int, d: Int, arr: MLXArray)] = []
-        for (i, layer) in layers.enumerated() {
-            guard let moe = layer.mlp as? DeepseekV3MoE, actual[i] != nil else { continue }
+        for i in 0 ..< layerCount where actual[i] != nil {
             for d in Self.lookaheads {
                 let j = i - d + 1
-                guard j >= 0, j < inputs.count else { continue }
-                guesses.append((i, d, ranking(moe, layer.postAttentionLayerNorm, inputs[j], top: maxGuess)))
+                guard j >= 0, j < inputs.count, let r = rank(i, inputs[j], maxGuess) else { continue }
+                guesses.append((i, d, r))
             }
         }
         let actualArrays = actual.sorted { $0.key < $1.key }
