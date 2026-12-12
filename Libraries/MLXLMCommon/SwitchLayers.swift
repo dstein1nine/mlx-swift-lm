@@ -1551,6 +1551,11 @@ open class SwitchLinear: Module, Quantizable {
     public var unstackedSSDMap: [Int: (path: String, tensorName: String)]?
     public var tensorName: String?
 
+    // resolveSSDInfo() runs per expert call on the decode path; building the URL there
+    // made Foundation lstat the file every time (~4.7% of MiniMax's main thread).
+    private let ssdPathLock = NSLock()
+    private var ssdPathCache: (dir: URL, file: String, path: String)?
+
     public let inputDims: Int
     public let outputDims: Int
     public let numExperts: Int
@@ -1564,7 +1569,11 @@ open class SwitchLinear: Module, Quantizable {
         guard let tName = self.tensorName,
               let filename = ExpertStreamerManager.shared?.getFile(for: tName),
               let dir = ExpertStreamingConfig.shared.modelDirectory else { return nil }
+        ssdPathLock.lock()
+        defer { ssdPathLock.unlock() }
+        if let c = ssdPathCache, c.file == filename, c.dir == dir { return (c.path, tName) }
         let path = dir.appendingPathComponent(filename).path
+        ssdPathCache = (dir, filename, path)
         return (path, tName)
         #else
         return nil
